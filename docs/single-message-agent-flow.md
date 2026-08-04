@@ -1,9 +1,10 @@
 # 单条用户消息链路设计
 
-本文只描述一条普通用户消息从支持 `BaseChannel._handle_message()` 的聊天通道进入
-nanobot，到回复写回原通道的主链路。
-它不展开 cron、automation、subagent、system turn、`process_direct()`、WebSocket
-协议细节或其他后台链路。阅读源码时，建议按本文的节点编号跳转。
+本文描述一条普通用户消息从 CLI `nanobot agent --message` 或支持
+`BaseChannel._handle_message()` 的聊天通道进入 nanobot，到回复写回终端/原通道的
+主链路。CLI 一次性模式和通道模式在 `AgentLoop._process_message()` 之后汇合。
+本文不展开交互式 CLI、cron、automation、subagent、system turn、WebSocket 协议
+细节或其他后台链路。阅读源码时，建议按本文的节点编号跳转。
 
 ## 目标与范围
 
@@ -30,7 +31,10 @@ nanobot，到回复写回原通道的主链路。
 
 ```mermaid
 flowchart LR
+    A1[CLI --message] --> A2[commands.agent\n配置与 AgentLoop]
+    A2 --> A3[AgentLoop.process_direct\n一次性入口]
     A[聊天平台事件] --> B[BaseChannel._handle_message\n授权与归一化]
+    A3 --> F[AgentLoop._process_message\nTurnContext 阶段管线]
     B --> C[MessageBus.inbound\n排队]
     C --> D[AgentLoop.run\n消费与分发]
     D --> E[AgentLoop._dispatch\n会话锁与投递路由]
@@ -50,7 +54,25 @@ flowchart LR
     Q --> R[ChannelManager._dispatch_outbound]
     R --> S[BaseChannel.send/send_delta]
     S --> T[聊天平台回复]
+    O --> U[CLI renderer\n终端输出]
 ```
+
+### CLI-00 至 CLI-08：一次性命令入口
+
+位置：`nanobot/cli/commands.py` 的 `agent()`，仅关注 `--message` 分支。
+
+1. `agent()` 读取命令行参数，加载配置并创建 provider、`MessageBus`、cron 和
+   `AgentLoop`。
+2. `--message` 命中一次性模式；它不启动 `AgentLoop.run()`，也不消费 inbound
+   queue，而是在 `run_once()` 中调用 `agent_loop.process_direct()`。
+3. `process_direct()` 创建本条输入并进入与通道 turn 相同的
+   `AgentLoop._process_message()` 阶段链路。
+4. CLI 用 `StreamRenderer` 接收进度和流式增量；如果没有流式输出，再打印最终
+   `OutboundMessage.content`。
+5. 一次性 turn 结束后关闭 MCP 连接，`asyncio.run(run_once())` 返回，命令进程结束。
+
+因此，从 CLI 入口继续阅读时，直接从下方的 **05. 创建 TurnContext 与阶段管线**
+开始；CLI-00 至 CLI-08 只负责“如何进入核心链路”和“如何展示结果”。
 
 ## 节点说明
 
@@ -260,6 +282,7 @@ outbound 队列。它不等待最终回答才发送，因此支持流式的通�
 ## 相关源码
 
 - `nanobot/channels/base.py`
+- `nanobot/cli/commands.py`
 - `nanobot/bus/queue.py`
 - `nanobot/agent/loop.py`
 - `nanobot/agent/turn_delivery.py`

@@ -2405,11 +2405,16 @@ def agent(
     logs: bool = typer.Option(False, "--logs/--no-logs", help="Show nanobot runtime logs during chat"),
 ):
     """Interact with the agent directly."""
+    # 单条消息链路 CLI-00：Typer 在这里把命令行参数收集成一次 agent 调用。
+    # 本次只跟踪传入 --message 的一次性模式；没有 --message 时进入交互式
+    # bus 模式，属于另一条链路，不在这里展开。
     from nanobot.bus.queue import MessageBus
     from nanobot.cron.service import CronService
     from nanobot.providers.factory import make_provider
     from nanobot.providers.image_generation import image_gen_provider_configs
 
+    # CLI-01：加载配置并解析 provider。失败在命令入口直接转换为可读错误，
+    # 不创建 AgentLoop，也不会产生任何模型请求。
     config = _load_runtime_config(config, workspace)
     try:
         provider = make_provider(config)
@@ -2417,6 +2422,8 @@ def agent(
         _print_agent_start_error(exc)
         raise typer.Exit(1) from exc
 
+    # CLI-02：准备 workspace 模板和消息总线；一次性模式虽然不消费 bus，
+    # 仍复用 AgentLoop 所需的 bus、cron 和 workspace 初始化约定。
     sync_workspace_templates(config.workspace_path)
 
     bus = MessageBus()
@@ -2431,6 +2438,8 @@ def agent(
 
     _set_nanobot_logs(logs)
 
+    # CLI-03：从配置组装完整的 AgentLoop。这里把 provider、工具、session、
+    # MCP 和文件编辑 hook 接到核心 agent 编排器上，尚未发送用户消息。
     try:
         agent_loop = AgentLoop.from_config(
             config, bus,
@@ -2452,6 +2461,8 @@ def agent(
     # Shared reference for progress callbacks
     _thinking: ThinkingSpinner | None = None
 
+    # CLI-03a：为一次性 turn 准备 CLI 侧的进度适配器。AgentLoop 只发出统一的
+    # progress/reasoning/tool-hint 回调，是否显示、如何刷新终端由这里决定。
     def _make_progress(renderer: StreamRenderer | None = None):
         reasoning_buffer = _ReasoningBuffer()
 
@@ -2481,19 +2492,28 @@ def agent(
         return _cli_progress
 
     if message:
-        # Single message mode — direct call, no bus needed
+        # CLI-04：--message 命中一次性分支。它绕过 inbound/outbound bus，直接
+        # 调用 AgentLoop.process_direct()；后续仍复用同一套 turn、上下文、模型
+        # 和工具循环，区别只在 CLI 自己接收最终 OutboundMessage。
         async def run_once():
+            # CLI-05：创建终端渲染器，把 AgentLoop 的进度、流式文本和最终文本
+            # 连接到 stdout；renderer 不参与 agent 决策，只负责展示。
             renderer = StreamRenderer(
                 render_markdown=markdown,
                 bot_name=config.agents.defaults.bot_name,
                 bot_icon=config.agents.defaults.bot_icon,
             )
+            # CLI-06：process_direct() 将命令行文本封装成 InboundMessage，并
+            # 进入 AgentLoop._process_message() 的 restore -> compact -> command
+            # -> build -> run -> save -> respond 阶段链路。
             response = await agent_loop.process_direct(
                 message, session_id,
                 on_progress=_make_progress(renderer),
                 on_stream=renderer.on_delta,
                 on_stream_end=renderer.on_end,
             )
+            # CLI-07：流式响应已经由 renderer 增量输出时只做收尾；非流式响应
+            # 在这里一次性打印 OutboundMessage.content 和元数据。
             if not renderer.streamed:
                 await renderer.close()
                 print_kwargs: dict[str, Any] = {}
@@ -2505,6 +2525,8 @@ def agent(
                     metadata=response.metadata if response else None,
                     **print_kwargs,
                 )
+            # CLI-08：一次性 turn 结束后关闭本次 AgentLoop 打开的 MCP 连接，
+            # 然后 run_once() 返回，命令进程结束。
             await agent_loop.close_mcp()
 
         asyncio.run(run_once())
