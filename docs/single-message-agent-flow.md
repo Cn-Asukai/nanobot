@@ -194,7 +194,7 @@ outbound 队列。它不等待最终回答才发送，因此支持流式的通�
 2. `_execute_tools()` 按依赖关系拆分批次，必要时并发执行。
 3. `_run_tool()` 先做重复外部访问和工作区/SSRF 安全判断。
 4. `ToolRegistry.prepare_call()` 找到工具、转换参数并校验 schema。
-5. `prepare_call()` 返回具体工具后，`_run_tool()` 直接调用 `Tool.execute()`，并将异常包装为 `ToolResult`。
+5. `prepare_call()` 返回具体工具后，`_run_tool()` 直接调用 `Tool.execute()`，并将异常转换为可回传的工具结果文本和事件。
 6. Runner 将每个结果追加成 `role=tool` 消息，再次请求模型。
 
 工具不是回复链路的终点；工具结果必须回到模型，模型才能决定下一步或生成最终文本。
