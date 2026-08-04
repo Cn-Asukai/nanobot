@@ -331,6 +331,8 @@ class AgentRunner:
         return True
 
     async def run(self, spec: AgentRunSpec) -> AgentRunResult:
+        # 单条消息链路 09：Runner 为一次 turn 建立 hook 生命周期，并进入核心
+        # 迭代器。这里负责把异常、取消、最终结果统一收口，不负责平台发送。
         hook = spec.hook or AgentHook()
         messages = list(spec.initial_messages)
         context = AgentRunHookContext(messages=deepcopy(messages))
@@ -384,6 +386,9 @@ class AgentRunner:
         hook: AgentHook,
         messages: list[dict[str, Any]],
     ) -> AgentRunResult:
+        # 单条消息链路 09a：核心循环是“准备模型上下文 -> 请求 LLM -> 判断是否
+        # 有工具调用 -> 执行工具并追加结果 -> 再次请求”的状态机，直到得到最终
+        # 文本、错误或达到最大迭代次数。
         final_content: str | None = None
         tools_used: list[str] = []
         usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -451,6 +456,9 @@ class AgentRunner:
                 context.streamed_reasoning = True
 
             if response.should_execute_tools:
+                # 单条消息链路 11：模型没有直接结束，而是返回工具调用；先把
+                # assistant 的 tool_calls 记录进上下文，再执行工具并把 tool 消息
+                # 追加回 messages，下一次迭代会把完整上下文再次发给模型。
                 context.tool_calls = list(response.tool_calls)
                 if hook.wants_streaming():
                     await hook.on_stream_end(context, resuming=True)
@@ -799,6 +807,9 @@ class AgentRunner:
         *,
         malformed_retry: bool = False,
     ):
+        # 单条消息链路 09b：把治理后的 messages、工具 schema、runtime 参数交给
+        # provider。这里选择普通请求或流式请求，并把 provider 的文本/思考/工具
+        # 增量转成 Runner hook；provider 返回统一的 LLMResponse。
         timeout_s: float | None = spec.llm_timeout_s
         if timeout_s is None:
             # Default to a finite timeout to avoid per-session lock starvation when an LLM
@@ -1205,6 +1216,8 @@ class AgentRunner:
         hook: AgentHook | None = None,
         context: AgentHookContext | None = None,
     ) -> tuple[list[Any], list[dict[str, str]], BaseException | None]:
+        # 单条消息链路 11a：按依赖关系拆分 tool calls，必要时并发执行；最后将
+        # 每个调用的结果、事件和致命错误按原调用顺序汇总给 _run_core。
         hook = hook or AgentHook()
         context = context or AgentHookContext(iteration=0, messages=[])
         batches = self._partition_tool_batches(spec, tool_calls)
@@ -1256,6 +1269,8 @@ class AgentRunner:
         hook: AgentHook | None = None,
         context: AgentHookContext | None = None,
     ) -> tuple[Any, dict[str, str], BaseException | None]:
+        # 单条消息链路 11b：单个工具调用的安全闸门。先检查重复外部访问，再由
+        # ToolRegistry 解析/校验工具和参数，最后执行工具并把结果转换成模型可读文本。
         hook = hook or AgentHook()
         context = context or AgentHookContext(iteration=0, messages=[])
         hint = "\n\n[Analyze the error above and try a different approach.]"
@@ -1300,6 +1315,9 @@ class AgentRunner:
         await hook.before_execute_tool(context, tool_call, tool, params)
         try:
             if tool is not None:
+                # 单条消息链路 11e：prepare_call() 已经解析并校验出具体 Tool，
+                # 正常路径直接调用它；ToolRegistry.execute() 只是兼容旧工具注册表
+                # 的备用分支，不是本链路的主节点。
                 result = await tool.execute(**params)
             else:
                 result = await spec.tools.execute(tool_call.name, params)

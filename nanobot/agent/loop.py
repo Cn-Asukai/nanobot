@@ -842,6 +842,9 @@ class AgentLoop:
 
         Returns (final_content, tools_used, messages, stop_reason, had_injections).
         """
+        # 单条消息链路 08：这是 AgentLoop 与 AgentRunner 之间的适配层。它绑定
+        # session、workspace、请求上下文、流式回调和 checkpoint，然后只调用一次
+        # runner.run()；模型可能在 runner 内部经历多轮“模型 -> 工具 -> 模型”。
         self._sync_subagent_runtime_limits()
 
         async def _checkpoint(payload: dict[str, Any]) -> None:
@@ -1078,6 +1081,9 @@ class AgentLoop:
 
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
+        # 单条消息链路 03：这是 AgentLoop 的总入口。每次循环只取一条
+        # InboundMessage，先处理会改变运行状态的优先命令，再把普通用户消息
+        # 交给独立任务；本注释链路不展开 cron、automation 等其他入口。
         self._running = True
         try:
             await self._connect_mcp()
@@ -1171,6 +1177,9 @@ class AgentLoop:
 
     async def _dispatch(self, msg: InboundMessage) -> None:
         """Process a message: per-session serial, cross-session concurrent."""
+        # 单条消息链路 04：为本条消息确定 session，并取得该 session 的锁。
+        # 同一会话严格串行，不同会话可以并行；TurnDelivery 在这里建立本条
+        # 消息的回传路由和中途流式/进度回调。
         session_key = self._effective_session_key(msg)
         if session_key != msg.session_key:
             msg = dataclasses.replace(msg, session_key_override=session_key)
@@ -1198,6 +1207,8 @@ class AgentLoop:
                         pending_queue=pending,
                         delivery=delivery,
                     )
+                    # 单条消息链路 12：_process_message 已完成一个 turn；这里
+                    # 将最终 OutboundMessage 交给 delivery，统一发布回复和完成事件。
                     continuing = turn_continuation.internal_continuation_pending(msg.metadata)
                     await delivery.complete(
                         response,
@@ -1334,6 +1345,9 @@ class AgentLoop:
         attributes: Mapping[str, Any] | None = None,
     ) -> OutboundMessage | None:
         """Process a single inbound message and return the response."""
+        # 单条消息链路 05：把一条 InboundMessage 提升为 TurnContext，并按固定
+        # 阶段推进：恢复现场 -> 压缩上下文 -> 命令判断 -> 构建提示词 -> 模型循环
+        # -> 保存会话 -> 组装回复。每个阶段都围绕同一个 ctx 工作。
         kind = TurnKind.SYSTEM if msg.channel == "system" else TurnKind.USER
         if kind is TurnKind.SYSTEM:
             destination = (
@@ -1498,6 +1512,9 @@ class AgentLoop:
 
     async def _restore_turn(self, ctx: TurnContext) -> None:
         """Restore checkpoint / pending user turn; reference non-image attachments."""
+        # 单条消息链路 05a：恢复本 session 上一次被中断的 checkpoint 和待保存的
+        # 用户输入，同时把附件路径规范成模型可引用的文本。普通新消息通常在这里
+        # 没有可恢复状态，但仍必须经过该节点。
         msg = ctx.msg
 
         if ctx.kind is TurnKind.USER and msg.media:
@@ -1533,10 +1550,14 @@ class AgentLoop:
             self.sessions.save(ctx.session)
 
     async def _compact_session(self, ctx: TurnContext) -> None:
+        # 单条消息链路 05b：在构建 prompt 前检查上下文容量，必要时压缩 session
+        # 历史，并把本次压缩摘要放进 TurnContext 供 ContextBuilder 使用。
         ctx.session, pending = self.auto_compact.prepare_session(ctx.session, ctx.session_key)
         ctx.pending_summary = pending
 
     async def _dispatch_command(self, ctx: TurnContext) -> bool:
+        # 单条消息链路 05c：识别普通用户消息是否为 slash command。普通文本返回
+        # False 继续模型链路；命令命中时生成直接回复并提前结束本条 turn。
         if ctx.kind is TurnKind.SYSTEM:
             return False
         raw = ctx.msg.content.strip()
@@ -1585,6 +1606,9 @@ class AgentLoop:
         return False
 
     async def _build_turn(self, ctx: TurnContext) -> None:
+        # 单条消息链路 06：为本条 turn 选定不可变 runtime，读取 session 历史，
+        # 合并记忆/技能/工作区上下文，并生成真正发送给模型的 initial_messages。
+        # 用户消息也在这里提前落盘，保证模型调用失败时输入不会丢失。
         runtime = ctx.runtime
         if runtime is None:
             runtime = self.runtime_for_session(ctx.session)
@@ -1647,6 +1671,9 @@ class AgentLoop:
             ctx.on_retry_wait = ctx.delivery.retry_wait_callback()
 
     async def _run_turn(self, ctx: TurnContext) -> None:
+        # 单条消息链路 07：通知 delivery “模型开始运行”，再把已构建的提示词和
+        # 本条 turn 的回调交给 AgentRunner。AgentLoop 在这里完成编排，不直接
+        # 处理 provider 协议或工具参数。
         if ctx.visible_run_started_at is None:
             ctx.visible_run_started_at = time.time()
         await ctx.delivery.running(started_at=ctx.visible_run_started_at)
@@ -1682,6 +1709,9 @@ class AgentLoop:
             await turn_continuation.maybe_continue_turn(ctx)
 
     async def _persist_turn(self, ctx: TurnContext) -> None:
+        # 单条消息链路 12a：把 runner 返回的 assistant/tool 消息写回 session，
+        # 记录延迟并清理 pending/checkpoint。保存先于最终出站发布，保证会话状态
+        # 与用户看到的回复对应。
         turn_continuation.prepare_save_boundary(ctx)
 
         if (
@@ -1731,6 +1761,8 @@ class AgentLoop:
             )
 
     async def _prepare_outbound(self, ctx: TurnContext) -> None:
+        # 单条消息链路 12b：把 turn 的最终文本、路由、停止原因和流式状态组装成
+        # OutboundMessage；这里只构造统一事件，不调用任何平台 SDK。
         if ctx.suppress_response:
             ctx.outbound = None
             return

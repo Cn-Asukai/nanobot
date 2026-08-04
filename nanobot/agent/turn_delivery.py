@@ -59,6 +59,8 @@ class TurnDeliveryFactory:
         *,
         enable_stream: bool = False,
     ) -> TurnDelivery:
+        # 单条消息链路 04a：把输入消息映射到最终发送目标，并创建本条 turn
+        # 的 delivery。路由策略只改变“发到哪里”，不改变 AgentRunner 的输入。
         route = self._default_route(msg, session_key)
         if self.route_policy is not None:
             route = self.route_policy(msg, session_key, route)
@@ -224,6 +226,8 @@ class TurnDelivery:
         *,
         publish_completion: bool,
     ) -> None:
+        # 单条消息链路 12：turn 的最终文本已经由 AgentLoop 组装完成；先把
+        # OutboundMessage 放入出站队列，再发布 turn_completed 生命周期事件。
         completed_channel = self.lifecycle_message.channel
         completed_chat_id = self.lifecycle_message.chat_id
         if response is not None:
@@ -277,6 +281,8 @@ class TurnDelivery:
         return f"{self._stream_base_id}:{self._stream_segment}"
 
     async def _publish_stream(self, delta: str) -> None:
+        # 单条消息链路 10：模型产生文本增量时，delivery 把它包装成统一的
+        # StreamDeltaEvent。这样流式通道和非流式通道都只依赖 OutboundMessage。
         await self.bus.publish_outbound(
             outbound_message_for_event(
                 channel=self.delivery_message.channel,

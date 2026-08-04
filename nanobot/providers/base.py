@@ -694,6 +694,8 @@ class LLMProvider(ABC):
         on_retry_wait: Callable[[str], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         """Call chat_stream() with retry on transient provider failures."""
+        # 单条消息链路 09c：provider 适配器在这里统一处理流式请求的参数默认值、
+        # 瞬时错误重试和增量回调，最终仍返回一个完整的 LLMResponse 给 Runner。
         if max_tokens is self._SENTINEL or max_tokens is None:
             max_tokens = self.generation.max_tokens
         if temperature is self._SENTINEL or temperature is None:
@@ -757,6 +759,8 @@ class LLMProvider(ABC):
         ``_build_kwargs`` never sees ``None`` for ``max_tokens`` / ``temperature``
         (which would crash ``max(1, max_tokens)``).
         """
+        # 单条消息链路 09c：非流式请求走同一套 provider 重试/异常归一化接口，
+        # 让 Runner 不需要区分具体厂商的 SDK 和错误格式。
         if max_tokens is self._SENTINEL or max_tokens is None:
             max_tokens = self.generation.max_tokens
         if temperature is self._SENTINEL or temperature is None:

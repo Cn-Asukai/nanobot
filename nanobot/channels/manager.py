@@ -650,6 +650,9 @@ class ChannelManager:
 
     async def _dispatch_outbound(self) -> None:
         """Dispatch outbound messages to the appropriate channel."""
+        # 单条消息链路 15：出站 dispatcher 将统一事件重新分流到目标 channel。
+        # 普通最终回复走 send()，流式增量走 send_delta()；这里处理合并、去重、
+        # 重试和未知 channel，但不再理解 agent 内部的 session 或 prompt。
         logger.info("Outbound dispatcher started")
 
         # Buffer for messages that couldn't be processed during delta coalescing
@@ -792,6 +795,8 @@ class ChannelManager:
     @staticmethod
     async def _send_once(channel: BaseChannel, msg: OutboundMessage) -> None:
         """Send one outbound message without retry policy."""
+        # 单条消息链路 16：把 OutboundMessage 的统一事件类型映射到 channel
+        # 的具体发送接口，最终由 Telegram/Discord/WebSocket 等适配器写回平台。
         event = outbound_event_from_message(msg)
         if isinstance(event, ProgressEvent) and event.reasoning_end:
             await ChannelManager._send_reasoning_end(channel, msg, event)

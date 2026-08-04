@@ -237,6 +237,9 @@ class BaseChannel(ABC):
         can pass that entity as ``authorization_id`` without changing the
         sender's identity.  When omitted, authorization remains sender-based.
         """
+        # 单条消息链路 00：具体平台的 start()/回调先把原始事件整理成这里
+        # 的参数。这个统一入口只做授权、路由元数据归一化和 InboundMessage
+        # 封装，然后交给 MessageBus；平台差异不再进入 AgentLoop。
         permission_id = authorization_id if authorization_id is not None else sender_id
         if not self.is_allowed(permission_id):
             if is_dm:
@@ -275,6 +278,7 @@ class BaseChannel(ABC):
             session_key_override=session_key,
         )
 
+        # 单条消息链路 01：消息离开通道适配器，进入 agent 的 inbound 队列。
         await self.bus.publish_inbound(msg)
 
     @classmethod

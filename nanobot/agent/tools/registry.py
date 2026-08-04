@@ -90,6 +90,8 @@ class ToolRegistry:
         sorted and appended.  The result is cached until the next
         register/unregister call.
         """
+        # 单条消息链路 09d：把已注册工具暴露为 provider 能理解的 schema，作为
+        # 模型请求的一部分；这里只描述工具，不执行工具。
         if self._cached_definitions is not None:
             return self._cached_definitions
 
@@ -114,6 +116,9 @@ class ToolRegistry:
         params: Any,
     ) -> tuple[Tool | None, Any, str | None]:
         """Resolve, cast, and validate one tool call."""
+        # 单条消息链路 11c：把模型返回的工具名和 JSON 参数解析为具体 Tool
+        # 实例及已校验参数。任何解析/校验错误都作为 tool 结果返回给模型，
+        # 不直接穿透到平台层。
         tool = self._tools.get(name)
         if not tool:
             suggestion = self._suggest_name(str(name))
