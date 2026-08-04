@@ -651,10 +651,9 @@ class AgentLoop:
         runtime_context_blocks: list[RuntimeContextBlock] | None = None,
         **kwargs: Any,
     ) -> bool:
-        """Persist the triggering user message before the turn starts.
-
-        Returns True if the message was persisted.
-        """
+        """在 turn 开始前保存触发本次处理的用户消息，并返回是否已保存。"""
+        # process_direct 链路 04：输入先写入 session 并标记为待完成 turn，
+        # 这样模型调用失败或进程中断时，下一次请求仍能恢复这条用户输入。
         if not turn_continuation.should_persist_user_message(msg.metadata):
             return False
         media_paths = [p for p in (msg.media or []) if isinstance(p, str) and p]
@@ -680,7 +679,9 @@ class AgentLoop:
         return False
 
     def _build_initial_messages(self, ctx: TurnContext) -> list[dict[str, Any]]:
-        """Build the initial message list for the LLM turn."""
+        """为本次 LLM turn 构建初始消息列表。"""
+        # process_direct 链路 07：把 session 历史、当前文本、附件、记忆摘要、
+        # runtime context 和工作区范围交给 ContextBuilder，生成真正发给模型的 prompt。
         assert ctx.session is not None
         scope = self.workspace_scopes.for_message(ctx.msg, ctx.session.metadata)
         return self.context.build_messages(
@@ -697,6 +698,9 @@ class AgentLoop:
         )
 
     def _request_context_for_turn(self, ctx: TurnContext) -> RequestContext:
+        """为本次 turn 生成工具和运行时回调使用的请求上下文。"""
+        # process_direct 链路 06：将 channel、chat、session、workspace、turn_id
+        # 和原始用户文本绑定起来，后续工具据此知道请求来自哪里以及能访问什么。
         assert ctx.session is not None
         scope = self.workspace_scopes.for_turn(
             channel=ctx.delivery.route.channel,
@@ -721,6 +725,9 @@ class AgentLoop:
         self,
         ctx: TurnContext,
     ) -> list[RuntimeContextBlock]:
+        """收集本次 turn 的动态运行时上下文。"""
+        # process_direct 链路 06a：先使用已绑定的 RequestContext，再合并工具和
+        # AgentLoop 注册的 RuntimeContextProvider 返回的上下文块。
         assert ctx.request_context is not None
         return await self._resolve_runtime_context_for_request(
             ctx.request_context,
@@ -732,6 +739,7 @@ class AgentLoop:
         request: RequestContext,
         tools: ToolRegistry,
     ) -> list[RuntimeContextBlock]:
+        """根据请求上下文解析所有运行时上下文提供者。"""
         providers = [
             *tools.get_runtime_context_providers(),
             *self._runtime_context_providers,
@@ -833,14 +841,11 @@ class AgentLoop:
         tools: ToolRegistry | None = None,
         request_context: RequestContext | None = None,
     ) -> tuple[str | None, list[str], list[dict], str, bool]:
-        """Run the agent iteration loop.
+        """运行 agent 的多轮迭代，并返回最终文本、消息和停止原因。
 
-        *on_stream*: called with each content delta during streaming.
-        *on_stream_end(resuming, merge_next)*: called when a streaming session finishes.
-        ``resuming=True`` means the active turn continues. ``merge_next=True`` means
-        the next text segment belongs to the same user-visible assistant message.
-
-        Returns (final_content, tools_used, messages, stop_reason, had_injections).
+        `on_stream` 在流式文本增量到达时调用；`on_stream_end` 在一个流式片段结束时
+        调用。`resuming=True` 表示当前 turn 还会继续，`merge_next=True` 表示下一段
+        文本仍属于同一条用户可见的 assistant 消息。
         """
         # 单条消息链路 08：这是 AgentLoop 与 AgentRunner 之间的适配层。它绑定
         # session、workspace、请求上下文、流式回调和 checkpoint，然后只调用一次
@@ -853,14 +858,7 @@ class AgentLoop:
             self._set_runtime_checkpoint(session, payload)
 
         async def _drain_pending(*, limit: int = _MAX_INJECTIONS_PER_TURN) -> list[dict[str, Any]]:
-            """Drain follow-up messages from the pending queue.
-
-            When no messages are immediately available but sub-agents
-            spawned in this dispatch are still running, blocks until at
-            least one result arrives (or timeout).  This keeps the runner
-            loop alive so subsequent sub-agent completions are consumed
-            in-order rather than dispatched separately.
-            """
+            """从 pending queue 取出后续消息，并转换为模型可读的 user 消息。"""
             if pending_queue is None:
                 return []
 
@@ -925,9 +923,8 @@ class AgentLoop:
                 except asyncio.QueueEmpty:
                     break
 
-            # Block if nothing drained but sub-agents spawned in this dispatch
-            # are still running.  Keeps the runner loop alive so subsequent
-            # completions are injected in-order rather than dispatched separately.
+            # 如果当前没有可立即取出的消息，但本次 dispatch 产生的 subagent 仍在运行，
+            # 就等待至少一个结果，保持 runner 循环存活并按顺序注入后续结果。
             if (not items
                     and session is not None
                     and self.subagents.get_running_count_by_session(session.key) > 0):
@@ -969,7 +966,7 @@ class AgentLoop:
         request_token = bind_request_context(request_ctx)
         workspace_token = bind_workspace_scope(effective_scope)
         turn_scope_stack = ExitStack()
-        # Compute lazily because create_goal may create goal metadata during this run.
+        # 延迟计算，因为本次运行中的 create_goal 可能会动态创建目标 metadata。
         def _goal_continue() -> str | None:
             _goal_lines = goal_state_runtime_lines(session.metadata if session is not None else None)
             if not _goal_lines:
@@ -1005,6 +1002,8 @@ class AgentLoop:
                 ephemeral=ephemeral,
                 run_extra_hooks_for_ephemeral=run_extra_hooks_for_ephemeral,
             ))
+            # process_direct 链路 09：把已构建的 prompt、runtime、工具注册表、hook、
+            # 流式回调和 checkpoint 组成 AgentRunSpec，交给 AgentRunner 执行模型/工具循环。
             result = await self.runner.run(AgentRunSpec(
                 initial_messages=initial_messages,
                 tools=effective_tools,
@@ -1023,8 +1022,8 @@ class AgentLoop:
                 retry_wait_callback=on_retry_wait,
                 checkpoint_callback=_checkpoint,
                 injection_callback=_drain_pending,
-                # Sustained goals may legitimately exceed NANOBOT_LLM_TIMEOUT_S; idle stall
-                # is still capped by NANOBOT_STREAM_IDLE_TIMEOUT_S in streaming providers.
+                # 持续目标可能合理地超过 NANOBOT_LLM_TIMEOUT_S；流式 provider 仍由
+                # NANOBOT_STREAM_IDLE_TIMEOUT_S 限制无输出停顿时间。
                 llm_timeout_s=runner_wall_llm_timeout_s(
                     self.sessions,
                     session.key if session is not None else session_key,
@@ -1044,6 +1043,9 @@ class AgentLoop:
             reset_workspace_scope(workspace_token)
             reset_request_context(request_token)
             reset_file_states(file_state_token)
+        # process_direct 链路 11：接收 runner 的最终文本、完整消息、工具使用情况和
+        # stop_reason，交回 TurnContext，随后由 _persist_turn() 和 _prepare_outbound()
+        # 完成本次 direct turn 的收尾。
         self._last_usage = result.usage
         if result.stop_reason == "max_iterations":
             logger.warning("Max iterations ({}) reached", self.max_iterations)
@@ -1344,7 +1346,7 @@ class AgentLoop:
         on_runtime_admitted: Callable[[LLMRuntime], Awaitable[None]] | None = None,
         attributes: Mapping[str, Any] | None = None,
     ) -> OutboundMessage | None:
-        """Process a single inbound message and return the response."""
+        """处理一条入站消息并返回出站响应。"""
         # 单条消息链路 05：把一条 InboundMessage 提升为 TurnContext，并按固定
         # 阶段推进：恢复现场 -> 压缩上下文 -> 命令判断 -> 构建提示词 -> 模型循环
         # -> 保存会话 -> 组装回复。每个阶段都围绕同一个 ctx 工作。
@@ -1395,9 +1397,8 @@ class AgentLoop:
             tools=tools,
             attributes=dict(attributes or {}),
         )
-        # A streaming callback may be present even when the final text comes from a
-        # non-streaming recovery. Only the last completed segment can suppress the
-        # regular outbound message.
+        # 即使最终文本来自非流式恢复，也可能存在流式回调。只有最后完成的片段
+        # 才能抑制普通的最终出站消息，避免同一回复重复展示。
         if ctx.on_stream is not None:
             stream_callback = ctx.on_stream
             stream_end_callback = ctx.on_stream_end
@@ -1455,6 +1456,9 @@ class AgentLoop:
         name: str,
         handler: Callable[[TurnContext], Awaitable[_T]],
     ) -> _T:
+        """执行一个 turn 阶段并记录耗时；异常会带着阶段名称继续抛出。"""
+        # process_direct 链路 05：阶段包装器让 restore、compact、command、build、
+        # run、save、respond 具有统一的计时和故障定位方式。
         started_at = time.perf_counter()
         try:
             result = await handler(ctx)
@@ -1511,7 +1515,7 @@ class AgentLoop:
         )
 
     async def _restore_turn(self, ctx: TurnContext) -> None:
-        """Restore checkpoint / pending user turn; reference non-image attachments."""
+        """恢复中断 checkpoint 和待完成用户 turn，并规范化非图片附件引用。"""
         # 单条消息链路 05a：恢复本 session 上一次被中断的 checkpoint 和待保存的
         # 用户输入，同时把附件路径规范成模型可引用的文本。普通新消息通常在这里
         # 没有可恢复状态，但仍必须经过该节点。
@@ -1550,12 +1554,14 @@ class AgentLoop:
             self.sessions.save(ctx.session)
 
     async def _compact_session(self, ctx: TurnContext) -> None:
+        """在生成模型上下文前检查并按需压缩 session 历史。"""
         # 单条消息链路 05b：在构建 prompt 前检查上下文容量，必要时压缩 session
         # 历史，并把本次压缩摘要放进 TurnContext 供 ContextBuilder 使用。
         ctx.session, pending = self.auto_compact.prepare_session(ctx.session, ctx.session_key)
         ctx.pending_summary = pending
 
     async def _dispatch_command(self, ctx: TurnContext) -> bool:
+        """分发 slash command；返回 True 表示命令已经生成响应并结束 turn。"""
         # 单条消息链路 05c：识别普通用户消息是否为 slash command。普通文本返回
         # False 继续模型链路；命令命中时生成直接回复并提前结束本条 turn。
         if ctx.kind is TurnKind.SYSTEM:
@@ -1606,6 +1612,7 @@ class AgentLoop:
         return False
 
     async def _build_turn(self, ctx: TurnContext) -> None:
+        """准备 runtime、历史、请求上下文和发送给模型的初始消息。"""
         # 单条消息链路 06：为本条 turn 选定不可变 runtime，读取 session 历史，
         # 合并记忆/技能/工作区上下文，并生成真正发送给模型的 initial_messages。
         # 用户消息也在这里提前落盘，保证模型调用失败时输入不会丢失。
@@ -1671,6 +1678,7 @@ class AgentLoop:
             ctx.on_retry_wait = ctx.delivery.retry_wait_callback()
 
     async def _run_turn(self, ctx: TurnContext) -> None:
+        """启动本次模型运行，并把 turn 输入交给 AgentRunner。"""
         # 单条消息链路 07：通知 delivery “模型开始运行”，再把已构建的提示词和
         # 本条 turn 的回调交给 AgentRunner。AgentLoop 在这里完成编排，不直接
         # 处理 provider 协议或工具参数。
@@ -1709,6 +1717,7 @@ class AgentLoop:
             await turn_continuation.maybe_continue_turn(ctx)
 
     async def _persist_turn(self, ctx: TurnContext) -> None:
+        """保存本次 turn 的消息、延迟和 checkpoint 清理结果。"""
         # 单条消息链路 12a：把 runner 返回的 assistant/tool 消息写回 session，
         # 记录延迟并清理 pending/checkpoint。保存先于最终出站发布，保证会话状态
         # 与用户看到的回复对应。
@@ -1761,6 +1770,7 @@ class AgentLoop:
             )
 
     async def _prepare_outbound(self, ctx: TurnContext) -> None:
+        """将 turn 结果组装成最终的 OutboundMessage。"""
         # 单条消息链路 12b：把 turn 的最终文本、路由、停止原因和流式状态组装成
         # OutboundMessage；这里只构造统一事件，不调用任何平台 SDK。
         if ctx.suppress_response:
@@ -1791,7 +1801,7 @@ class AgentLoop:
         *,
         should_truncate_text: bool = False,
     ) -> list[dict[str, Any]]:
-        """Strip volatile multimodal payloads before writing session history."""
+        """写入 session 历史前移除易失的多模态载荷。"""
         filtered: list[dict[str, Any]] = []
         for block in content:
             if not isinstance(block, dict):
@@ -1824,7 +1834,9 @@ class AgentLoop:
         *,
         turn_latency_ms: int | None = None,
     ) -> None:
-        """Save new-turn messages into session, truncating large tool results."""
+        """将本轮新增消息写入 session，并截断过大的工具结果。"""
+        # process_direct 链路 10：只保存本轮新增消息，清理内部元数据，校验
+        # assistant tool call 与 tool result 的配对，并把持久化后的 session 更新到磁盘。
         from datetime import datetime
 
         declared_tool_call_ids = {
@@ -1850,7 +1862,8 @@ class AgentLoop:
             )
             role, content = entry.get("role"), entry.get("content")
             if role == "assistant" and not content and not entry.get("tool_calls"):
-                continue  # skip empty assistant messages — they poison session context
+                # 空 assistant 消息会污染后续模型上下文，因此不落盘。
+                continue
             if role == "tool":
                 tool_call_id = entry.get("tool_call_id")
                 tool_call_id_str = str(tool_call_id) if tool_call_id else ""
@@ -1859,7 +1872,7 @@ class AgentLoop:
                     or tool_call_id_str not in declared_tool_call_ids
                     or tool_call_id_str in fulfilled_tool_call_ids
                 ):
-                    # Undeclared tool results corrupt future provider requests.
+                    # 没有对应声明的工具结果会破坏后续 provider 请求，因此丢弃。
                     logger.warning(
                         "Dropping invalid tool result {} from session {} during persistence",
                         tool_call_id_str or "(missing id)",
@@ -1872,7 +1885,7 @@ class AgentLoop:
                 elif isinstance(content, list):
                     filtered = self._sanitize_persisted_blocks(content, should_truncate_text=True)
                     if not filtered:
-                        # Preserve the tool_call/result pair after block filtering.
+                        # 即使多模态块被过滤，也保留 tool_call/result 配对。
                         filtered = [
                             {"type": "text", "text": "[tool result omitted during persistence]"}
                         ]
@@ -1923,7 +1936,9 @@ class AgentLoop:
         return True
 
     def _set_runtime_checkpoint(self, session: Session, payload: dict[str, Any]) -> None:
-        """Persist the latest in-flight turn state into session metadata."""
+        """将最新的进行中 turn 状态保存到 session metadata。"""
+        # process_direct 链路 09a：模型等待工具、工具执行完成或生成最终回复时
+        # 更新 checkpoint，供取消/崩溃后的下一次 turn 恢复。
         session.metadata[self._RUNTIME_CHECKPOINT_KEY] = payload
         self.sessions.save(session)
 
@@ -1950,7 +1965,7 @@ class AgentLoop:
         )
 
     def _restore_runtime_checkpoint(self, session: Session) -> bool:
-        """Materialize an unfinished turn into session history before a new request."""
+        """在新请求前将未完成 turn 的 checkpoint 物化回 session 历史。"""
         from datetime import datetime
 
         checkpoint = session.metadata.get(self._RUNTIME_CHECKPOINT_KEY)
@@ -2004,7 +2019,7 @@ class AgentLoop:
         return True
 
     def _restore_pending_user_turn(self, session: Session) -> bool:
-        """Close a turn that only persisted the user message before crashing."""
+        """关闭只来得及保存用户消息、随后发生中断的未完成 turn。"""
         from datetime import datetime
 
         if not session.metadata.get(self._PENDING_USER_TURN_KEY):
@@ -2044,10 +2059,20 @@ class AgentLoop:
         on_runtime_admitted: Callable[[LLMRuntime], Awaitable[None]] | None = None,
         attributes: Mapping[str, Any] | None = None,
     ) -> OutboundMessage | None:
-        """Process an external message directly and return the outbound payload."""
+        """直接处理一条外部消息，并返回最终的出站载荷。"""
+        # process_direct 链路 00：这是 CLI/API 一次性消息进入 AgentLoop 的直接
+        # 入口。它不从 inbound queue 消费消息，而是自行构造 InboundMessage，随后
+        # 复用 _process_message() 的完整 turn 阶段和 AgentRunner 模型循环。
         if channel == "system":
+            # system channel 只允许内部 turn 使用，外部直调用到这里立即拒绝。
             raise ValueError("channel 'system' is reserved for internal messages")
+
+        # process_direct 链路 01：确保本次 turn 所需的 MCP 工具已经连接；连接失败
+        # 会在进入模型前暴露，避免以不完整的工具集合开始推理。
         await self._connect_mcp()
+
+        # process_direct 链路 02：将“是否保存用户输入”转换为内部 metadata 标记，
+        # 再把 CLI/API 参数统一封装成 InboundMessage，供后续 TurnContext 使用。
         metadata: dict[str, Any] = {}
         if not persist_user_message:
             metadata[turn_continuation.SKIP_USER_PERSIST_META] = True
@@ -2055,10 +2080,15 @@ class AgentLoop:
             channel=channel, sender_id=sender_id, chat_id=chat_id,
             content=content, media=media or [], metadata=metadata,
         )
-        # Share the dispatch lock so direct calls serialize with bus turns.
+
+        # process_direct 链路 03：直接调用与 bus turn 共享同一把 session 锁，保证
+        # 同一会话的直调用和后台 bus turn 不会并发修改同一份 session 历史。
         lock = self._session_locks.setdefault(session_key, asyncio.Lock())
         try:
             async with lock:
+                # process_direct 链路 04：把一次性调用的 session、流式回调、hook、
+                # 工具、runtime 和属性按需转发给 _process_message()；未提供的选项
+                # 保持 AgentLoop 的默认行为。
                 kwargs: dict[str, Any] = {
                     "session_key": session_key,
                     "on_progress": on_progress,
@@ -2080,10 +2110,16 @@ class AgentLoop:
                     kwargs["on_runtime_admitted"] = on_runtime_admitted
                 if attributes is not None:
                     kwargs["attributes"] = dict(attributes)
+
+                # process_direct 链路 05：进入统一 turn 管线。此处返回的已经是
+                # _prepare_outbound() 组装好的 OutboundMessage，不经过 outbound bus；
+                # 调用方负责把 content 展示给终端或 HTTP 客户端。
                 return await self._process_message(
                     msg,
                     **kwargs,
                 )
         finally:
+            # process_direct 链路 06：无论模型成功、失败还是取消，都发布 idle 状态
+            # 并清掉该 session 的运行时 turn 引用，避免下一次直调用看到脏状态。
             await self.runtime_event_publisher.run_status_changed(msg, session_key, "idle")
             self.runtime_event_publisher.clear_turn(session_key)
