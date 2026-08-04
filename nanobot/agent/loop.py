@@ -652,7 +652,7 @@ class AgentLoop:
         **kwargs: Any,
     ) -> bool:
         """在 turn 开始前保存触发本次处理的用户消息，并返回是否已保存。"""
-        # process_direct 链路 04：输入先写入 session 并标记为待完成 turn，
+        # 共用 turn 节点 04：输入先写入 session 并标记为待完成 turn，
         # 这样模型调用失败或进程中断时，下一次请求仍能恢复这条用户输入。
         if not turn_continuation.should_persist_user_message(msg.metadata):
             return False
@@ -680,7 +680,7 @@ class AgentLoop:
 
     def _build_initial_messages(self, ctx: TurnContext) -> list[dict[str, Any]]:
         """为本次 LLM turn 构建初始消息列表。"""
-        # process_direct 链路 07：把 session 历史、当前文本、附件、记忆摘要、
+        # 共用 turn 节点 07：把 session 历史、当前文本、附件、记忆摘要、
         # runtime context 和工作区范围交给 ContextBuilder，生成真正发给模型的 prompt。
         assert ctx.session is not None
         scope = self.workspace_scopes.for_message(ctx.msg, ctx.session.metadata)
@@ -699,7 +699,7 @@ class AgentLoop:
 
     def _request_context_for_turn(self, ctx: TurnContext) -> RequestContext:
         """为本次 turn 生成工具和运行时回调使用的请求上下文。"""
-        # process_direct 链路 06：将 channel、chat、session、workspace、turn_id
+        # 共用 turn 节点 06：将 channel、chat、session、workspace、turn_id
         # 和原始用户文本绑定起来，后续工具据此知道请求来自哪里以及能访问什么。
         assert ctx.session is not None
         scope = self.workspace_scopes.for_turn(
@@ -726,7 +726,7 @@ class AgentLoop:
         ctx: TurnContext,
     ) -> list[RuntimeContextBlock]:
         """收集本次 turn 的动态运行时上下文。"""
-        # process_direct 链路 06a：先使用已绑定的 RequestContext，再合并工具和
+        # 共用 turn 节点 06a：先使用已绑定的 RequestContext，再合并工具和
         # AgentLoop 注册的 RuntimeContextProvider 返回的上下文块。
         assert ctx.request_context is not None
         return await self._resolve_runtime_context_for_request(
@@ -841,13 +841,16 @@ class AgentLoop:
         tools: ToolRegistry | None = None,
         request_context: RequestContext | None = None,
     ) -> tuple[str | None, list[str], list[dict], str, bool]:
-        """运行 agent 的多轮迭代，并返回最终文本、消息和停止原因。
+        """运行 agent 的多轮迭代，并返回五元组结果。
 
         `on_stream` 在流式文本增量到达时调用；`on_stream_end` 在一个流式片段结束时
         调用。`resuming=True` 表示当前 turn 还会继续，`merge_next=True` 表示下一段
         文本仍属于同一条用户可见的 assistant 消息。
+
+        返回值依次为：最终文本、已使用的工具名、完整消息列表、停止原因、是否发生
+        过消息注入。
         """
-        # 单条消息链路 08：这是 AgentLoop 与 AgentRunner 之间的适配层。它绑定
+        # 共用 turn 节点 08：这是 AgentLoop 与 AgentRunner 之间的适配层。它绑定
         # session、workspace、请求上下文、流式回调和 checkpoint，然后只调用一次
         # runner.run()；模型可能在 runner 内部经历多轮“模型 -> 工具 -> 模型”。
         self._sync_subagent_runtime_limits()
@@ -858,7 +861,12 @@ class AgentLoop:
             self._set_runtime_checkpoint(session, payload)
 
         async def _drain_pending(*, limit: int = _MAX_INJECTIONS_PER_TURN) -> list[dict[str, Any]]:
-            """从 pending queue 取出后续消息，并转换为模型可读的 user 消息。"""
+            """从 pending queue 取出后续消息，并转换为模型可读的 user 消息。
+
+            如果本次 dispatch 产生的 subagent 仍在运行且队列暂时为空，这里会等待
+            第一个结果或超时；这样后续结果可以按完成顺序注入当前 runner，而不会
+            被拆成独立的并发 turn。
+            """
             if pending_queue is None:
                 return []
 
@@ -1002,7 +1010,7 @@ class AgentLoop:
                 ephemeral=ephemeral,
                 run_extra_hooks_for_ephemeral=run_extra_hooks_for_ephemeral,
             ))
-            # process_direct 链路 09：把已构建的 prompt、runtime、工具注册表、hook、
+            # 共用 turn 节点 09：把已构建的 prompt、runtime、工具注册表、hook、
             # 流式回调和 checkpoint 组成 AgentRunSpec，交给 AgentRunner 执行模型/工具循环。
             result = await self.runner.run(AgentRunSpec(
                 initial_messages=initial_messages,
@@ -1043,7 +1051,7 @@ class AgentLoop:
             reset_workspace_scope(workspace_token)
             reset_request_context(request_token)
             reset_file_states(file_state_token)
-        # process_direct 链路 11：接收 runner 的最终文本、完整消息、工具使用情况和
+        # 共用 turn 节点 11：接收 runner 的最终文本、完整消息、工具使用情况和
         # stop_reason，交回 TurnContext，随后由 _persist_turn() 和 _prepare_outbound()
         # 完成本次 direct turn 的收尾。
         self._last_usage = result.usage
@@ -1457,7 +1465,7 @@ class AgentLoop:
         handler: Callable[[TurnContext], Awaitable[_T]],
     ) -> _T:
         """执行一个 turn 阶段并记录耗时；异常会带着阶段名称继续抛出。"""
-        # process_direct 链路 05：阶段包装器让 restore、compact、command、build、
+        # 共用 turn 节点 05：阶段包装器让 restore、compact、command、build、
         # run、save、respond 具有统一的计时和故障定位方式。
         started_at = time.perf_counter()
         try:
@@ -1835,7 +1843,7 @@ class AgentLoop:
         turn_latency_ms: int | None = None,
     ) -> None:
         """将本轮新增消息写入 session，并截断过大的工具结果。"""
-        # process_direct 链路 10：只保存本轮新增消息，清理内部元数据，校验
+        # 共用 turn 节点 10：只保存本轮新增消息，清理内部元数据，校验
         # assistant tool call 与 tool result 的配对，并把持久化后的 session 更新到磁盘。
         from datetime import datetime
 
@@ -1937,7 +1945,7 @@ class AgentLoop:
 
     def _set_runtime_checkpoint(self, session: Session, payload: dict[str, Any]) -> None:
         """将最新的进行中 turn 状态保存到 session metadata。"""
-        # process_direct 链路 09a：模型等待工具、工具执行完成或生成最终回复时
+        # 共用 turn 节点 09a：模型等待工具、工具执行完成或生成最终回复时
         # 更新 checkpoint，供取消/崩溃后的下一次 turn 恢复。
         session.metadata[self._RUNTIME_CHECKPOINT_KEY] = payload
         self.sessions.save(session)
